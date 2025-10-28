@@ -1,0 +1,376 @@
+ HASystems IoT Dashboard - Archivo único auto-contenido (HTML + CSS + JS)
+    Diseñado para monitorear y controlar dispositivos ESP8266/ESP32 a través de WebSocket.
+-->
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HASystems IoT Dashboard</title>
+    
+    <!-- 1. Carga Asíncrona de Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Configuración para usar la fuente Inter y colores oscuros -->
+    <script>
+        // Esta configuración se aplica justo después de cargar el script de Tailwind
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                    colors: {
+                        'primary-dark': '#1a202c',
+                        'card-light': '#374151',
+                    },
+                },
+            }
+        };
+    </script>
+    
+    <!-- CSS personalizado para asegurar el estilo de fondo -->
+    <style>
+        /* Asegura que el cuerpo ocupe toda la pantalla */
+        body {
+            background-color: #1a202c;
+            min-height: 100vh;
+        }
+    </style>
+</head>
+<body class="bg-primary-dark min-h-screen text-gray-100 font-sans p-6">
+
+    <header class="text-center mb-10">
+        <h1 class="text-4xl font-extrabold text-white">HASystems IoT Dashboard</h1>
+        <p class="text-gray-400 mt-2">Control de dispositivos WebSocket (ESP8266/ESP32)</p>
+    </header>
+    
+    <!-- Contenedor principal donde se inyectan las tarjetas -->
+    <div id="dashboard-container" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 max-w-6xl mx-auto">
+        <div class="p-6 text-center text-gray-500 col-span-full">Cargando dispositivos...</div>
+    </div>
+
+    <!-- 2. DATOS DE CONFIGURACIÓN (config.json) -->
+    <!-- El JS leerá esta etiqueta para obtener la configuración -->
+    <script id="config.json" type="application/json">
+[
+    {
+        "nombre": "Calentador del Agua",
+        "ip": "192.168.0.145",
+        "puerto": "81",
+        "tipo": "calentador_complejo"
+    },
+    {
+        "nombre": "Luz de Máquinas de Coser",
+        "ip": "192.168.0.126",
+        "puerto": "81",
+        "tipo": "switch"
+    }
+]
+    </script>
+
+    <!-- 3. LÓGICA PRINCIPAL (app.js) -->
+    <script>
+    // La variable 'config' lee directamente el contenido del script type="application/json"
+    const configElement = document.getElementById('config.json');
+    let config = [];
+    if (configElement) {
+        try {
+            config = JSON.parse(configElement.innerText.trim());
+        } catch (e) {
+            console.error("Error al parsear config.json:", e);
+        }
+    }
+    
+    class DeviceManager {
+        constructor() {
+            this.devices = {};
+            this.container = document.getElementById('dashboard-container');
+        }
+
+        // Carga la configuración e inicializa la aplicación
+        loadConfigAndInit() {
+            if (!config || config.length === 0) {
+                this.container.innerHTML = `<div class="p-6 text-center text-red-500">Error al cargar config.json: No se pudo obtener la configuración de dispositivos.</div>`;
+                return;
+            }
+
+            try {
+                this.initDevices(config);
+                this.renderDashboard();
+            } catch (error) {
+                this.container.innerHTML = `<div class="p-6 text-center text-red-500">Error al inicializar dispositivos. Detalles: ${error.message}</div>`;
+                console.error("Error loading config:", error);
+            }
+        }
+
+        // Inicializa los objetos de dispositivos
+        initDevices(config) {
+            config.forEach(deviceConfig => {
+                const deviceId = `${deviceConfig.ip}:${deviceConfig.puerto}`;
+                const device = {
+                    id: deviceId,
+                    name: deviceConfig.nombre,
+                    ip: deviceConfig.ip,
+                    puerto: deviceConfig.puerto,
+                    type: deviceConfig.tipo,
+                    ws: null, // Objeto WebSocket
+                    // Añadimos 'permanentError' para rastrear errores de seguridad del navegador.
+                    state: { connected: false, permanentError: null, data: {} }, // Estado actual del dispositivo
+                    htmlElement: null // Elemento DOM de la tarjeta
+                };
+                this.devices[deviceId] = device;
+                this.connectWebSocket(device);
+            });
+        }
+
+        // Renderiza el layout principal y todas las tarjetas de dispositivos
+        renderDashboard() {
+            // Limpiar el mensaje de "Cargando..."
+            this.container.innerHTML = ''; 
+            // Renderiza el contenedor principal y las tarjetas
+            Object.values(this.devices).forEach(device => {
+                device.htmlElement = this.createDeviceCard(device);
+                this.container.appendChild(device.htmlElement);
+            });
+        }
+
+        // Crea el esqueleto HTML de una tarjeta de dispositivo
+        createDeviceCard(device) {
+            const card = document.createElement('div');
+            card.id = `card-${device.id}`;
+            // Ajustes visuales para mejor contraste
+            card.className = "bg-gray-700 rounded-xl shadow-2xl p-4 transition-all duration-300 transform hover:scale-[1.02] border border-gray-600";
+            card.innerHTML = `
+                <div class="flex justify-between items-start mb-2">
+                    <h2 class="text-xl font-bold text-white">${device.name}</h2>
+                    <div id="status-${device.id}" class="status-indicator h-3 w-3 rounded-full bg-yellow-500 ring-2 ring-yellow-300 ml-4 transition-colors duration-500" title="Conectando..."></div>
+                </div>
+                <p class="text-sm text-gray-400 mb-3">${device.type} | ${device.ip}:${device.puerto}</p>
+                <div id="content-${device.id}" class="text-gray-300">
+                    <p>Esperando datos...</p>
+                </div>
+                <div id="controls-${device.id}" class="mt-4 flex justify-end">
+                    <!-- Los controles se inyectan aquí -->
+                </div>
+            `;
+            return card;
+        }
+
+        // --- Lógica de WebSocket ---
+
+        connectWebSocket(device) {
+            const wsUrl = `ws://${device.ip}:${device.puerto}`;
+            
+            // ALERTA DE SEGURIDAD: Explica la causa del error al intentar usar ws:// desde https://
+            if (window.location.protocol === 'https:') {
+                console.warn(`[WS] ALERTA DE SEGURIDAD: La página se carga con HTTPS, pero se intenta una conexión WebSocket insegura (${wsUrl}). Esta conexión es bloqueada por el navegador (SecurityError). La única solución es cargar esta página a través de HTTP o usar excepciones del navegador.`);
+            }
+
+            // Reseteamos el estado de error permanente antes de intentar conectar
+            device.state.permanentError = null;
+
+            try {
+                // Intentamos construir el WebSocket. El SecurityError ocurre aquí de forma síncrona.
+                device.ws = new WebSocket(wsUrl);
+
+                device.ws.onopen = () => {
+                    console.log(`[WS] Conectado a ${device.name}`);
+                    device.state.connected = true;
+                    this.updateDeviceUI(device);
+                };
+
+                device.ws.onmessage = (event) => {
+                    console.log(`[WS] Dato recibido de ${device.name}: ${event.data}`);
+                    this.handleMessage(device, event.data);
+                };
+
+                device.ws.onerror = (event) => {
+                    console.error(`[WS] Error en conexión a ${device.name}. Event:`, event);
+                    // Esto maneja errores de red asíncronos (desconexión, timeout)
+                    this.updateStatusIndicator(device, 'error');
+                };
+
+                device.ws.onclose = () => {
+                    console.log(`[WS] Desconectado de ${device.name}. Intentando reconectar en 5s...`);
+                    device.state.connected = false;
+                    this.updateDeviceUI(device);
+                    setTimeout(() => this.connectWebSocket(device), 5000);
+                };
+
+            } catch (error) {
+                // Captura el SecurityError SÍNCRONO (el error reportado)
+                device.state.permanentError = "El navegador bloqueó la conexión (HTTPS -> WS). Carga la página por HTTP.";
+                console.error(`[WS] ERROR SÍNCRONO AL CONSTRUIR WS para ${device.name}. Causa: ${error.message}`);
+                
+                // Actualizamos el estado visual y el contenido de la tarjeta inmediatamente
+                this.updateDeviceUI(device);
+            }
+        }
+
+        handleMessage(device, message) {
+            try {
+                if (device.type === 'calentador_complejo') {
+                    const data = JSON.parse(message);
+                    device.state.data = data;
+                } else if (device.type === 'switch') {
+                    // El estado es un texto simple como "Hason" o "Hasoff"
+                    device.state.data.rele = (message === 'Hason' || message === 'ON');
+                }
+                this.updateDeviceUI(device);
+            } catch (e) {
+                console.error(`Error procesando el mensaje de ${device.name}:`, e);
+                device.state.data.error = `Mensaje inválido: ${message}`;
+                this.updateDeviceUI(device);
+            }
+        }
+
+        sendCommand(deviceId, command) {
+            const device = this.devices[deviceId];
+            if (device.state.permanentError) {
+                console.warn(`[WS] No se puede enviar el comando a ${device.name}. Conexión bloqueada por el navegador.`);
+                return;
+            }
+            
+            if (device && device.ws && device.ws.readyState === WebSocket.OPEN) {
+                device.ws.send(command);
+                console.log(`[WS] Comando enviado a ${device.name}: ${command}`);
+            } else {
+                console.warn(`[WS] No se pudo enviar el comando a ${device.name}. Conexión no disponible.`);
+            }
+        }
+
+        // --- Lógica de Actualización de UI ---
+
+        updateStatusIndicator(device, statusOverride = null) {
+            const indicator = document.getElementById(`status-${device.id}`);
+            if (!indicator) return;
+
+            // Prioriza el error permanente sobre el estado de conexión
+            const status = device.state.permanentError ? 'error' : (statusOverride || (device.state.connected ? 'connected' : 'connecting'));
+            const card = document.getElementById(`card-${device.id}`);
+
+            indicator.className = `status-indicator h-3 w-3 rounded-full ml-4 ring-2 transition-colors duration-500`;
+
+            switch (status) {
+                case 'connected':
+                    indicator.classList.remove('animate-pulse');
+                    indicator.classList.add('bg-green-500', 'ring-green-300');
+                    indicator.title = 'Conectado';
+                    card.classList.remove('bg-gray-700', 'border-gray-600', 'bg-red-900/50', 'border-red-600/50');
+                    card.classList.add('bg-gray-800', 'border-green-500/50');
+                    break;
+                case 'error':
+                    indicator.classList.remove('animate-pulse');
+                    indicator.classList.add('bg-red-500', 'ring-red-300');
+                    indicator.title = device.state.permanentError ? 'ERROR DE SEGURIDAD' : 'Error de conexión';
+                    card.classList.remove('bg-gray-700', 'border-gray-600', 'bg-gray-800', 'border-green-500/50');
+                    card.classList.add('bg-red-900/50', 'border-red-600/50');
+                    break;
+                case 'connecting':
+                default:
+                    indicator.classList.add('bg-yellow-500', 'ring-yellow-300', 'animate-pulse');
+                    indicator.title = 'Conectando...';
+                    card.classList.remove('bg-gray-800', 'border-green-500/50', 'bg-red-900/50', 'border-red-600/50');
+                    card.classList.add('bg-gray-700', 'border-gray-600');
+                    break;
+            }
+        }
+
+        updateDeviceUI(device) {
+            this.updateStatusIndicator(device);
+            const contentDiv = document.getElementById(`content-${device.id}`);
+            const controlsDiv = document.getElementById(`controls-${device.id}`);
+
+            if (!contentDiv || !controlsDiv) return;
+            
+            // Si hay un error de seguridad permanente, mostramos el mensaje de error
+            if (device.state.permanentError) {
+                contentDiv.innerHTML = `
+                    <p class="text-lg font-bold text-red-300 mb-2">CONEXIÓN BLOQUEADA</p>
+                    <p class="text-sm text-red-200">${device.state.permanentError}</p>
+                    <p class="text-xs text-red-400 mt-2">Solución: Debes cargar esta página usando el protocolo HTTP, no HTTPS.</p>
+                `;
+                controlsDiv.innerHTML = ''; 
+                return;
+            }
+
+            // 1. Renderizar contenido (Sensores/Estado)
+            if (device.type === 'calentador_complejo') {
+                this.renderCalentadorContent(device, contentDiv);
+                this.renderControlToggle(device, controlsDiv, 'toggle');
+            } else if (device.type === 'switch') {
+                this.renderSwitchContent(device, contentDiv);
+                this.renderControlToggle(device, controlsDiv, 'toggle');
+            } else {
+                contentDiv.innerHTML = `<p class="text-red-400">Tipo de dispositivo no soportado: ${device.type}</p>`;
+                controlsDiv.innerHTML = '';
+            }
+        }
+
+        // --- Funciones de Renderizado Específicas ---
+
+        renderCalentadorContent(device, contentDiv) {
+            const data = device.state.data;
+            if (!data || Object.keys(data).length === 0) {
+                contentDiv.innerHTML = '<p>Esperando datos de sensores...</p>';
+                return;
+            }
+
+            const releState = data.rele ? 'ENCENDIDO' : 'APAGADO';
+            const releColor = data.rele ? 'text-green-400' : 'text-red-400';
+            const bloqueoState = data.bloqueo ? 'SÍ' : 'NO';
+
+            contentDiv.innerHTML = `
+                <div class="grid grid-cols-2 gap-2 text-sm">
+                    <div class="col-span-2 text-lg font-mono mb-2 ${releColor}">${device.name} está ${releState}</div>
+                    <div class="text-gray-400">Temperatura:</div>
+                    <div class="font-semibold text-lg">${data.temp ? data.temp.toFixed(1) + '°C' : 'N/A'}</div>
+
+                    <div class="text-gray-400">Bloqueo:</div>
+                    <div class="font-semibold">${bloqueoState}</div>
+
+                    <div class="text-gray-400">WiFi/MQTT:</div>
+                    <div class="font-semibold">${data.wifi ? 'OK' : 'FAIL'} / ${data.mqtt ? 'OK' : 'FAIL'}</div>
+                </div>
+            `;
+        }
+
+        renderSwitchContent(device, contentDiv) {
+            const releState = device.state.data.rele ? 'Hason' : 'Hasoff';
+            const releColor = device.state.data.rele ? 'text-green-400' : 'text-red-400';
+
+            contentDiv.innerHTML = `
+                <p class="text-lg font-mono ${releColor}">Estado: ${releState}</p>
+            `;
+        }
+
+
+        renderControlToggle(device, controlsDiv, command) {
+            const isON = device.state.data.rele;
+            const colorClass = isON ? 'bg-red-500 hover:bg-red-600' : 'bg-green-500 hover:bg-green-600';
+            const label = isON ? 'APAGAR' : 'ENCENDER';
+
+            controlsDiv.innerHTML = `
+                <button id="btn-${device.id}" 
+                    class="px-4 py-2 font-semibold text-white ${colorClass} rounded-lg shadow-md focus:outline-none focus:ring-2 focus:ring-opacity-75 focus:ring-offset-2 focus:ring-offset-gray-900 transition-colors duration-200"
+                    onclick="deviceManager.sendCommand('${device.id}', '${command}')">
+                    ${label}
+                </button>
+            `;
+        }
+    }
+
+    let deviceManager;
+
+    // Iniciar la aplicación después de que el DOM esté completamente cargado.
+    document.addEventListener('DOMContentLoaded', () => {
+        // La configuración de Tailwind se aplica en el head de forma síncrona,
+        // así que podemos inicializar la aplicación aquí sin necesidad de un cargador asíncrono.
+        deviceManager = new DeviceManager();
+        deviceManager.loadConfigAndInit();
+    });
+
+    </script>
+</body>
+</html>
